@@ -8,6 +8,7 @@ logic from ColorCode into a dedicated decoder class for better modularity.
 
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
+from scipy.sparse import csr_matrix
 
 from .base import BaseDecoder
 from .bp_decoder import BPDecoder
@@ -51,9 +52,6 @@ class BeliefConcatMatchingDecoder(BaseDecoder):
     def __init__(
         self,
         dem_manager: DemManager,
-        circuit_type: str,
-        num_obs: int,
-        comparative_decoding: bool = False,
         bp_cache_inputs: bool = True,
     ):
         """
@@ -63,33 +61,24 @@ class BeliefConcatMatchingDecoder(BaseDecoder):
         ----------
         dem_manager : DemManager
             Manager providing access to decomposed DEMs and matrices
-        circuit_type : str
-            Type of circuit (tri, rec, rec_stability, growing, cult+growing)
-        num_obs : int
-            Number of observables in the quantum code
-        comparative_decoding : bool, default False
-            Whether to enable comparative decoding for logical gap calculation
         bp_cache_inputs : bool, default True
             Whether to cache BP inputs for efficiency
         """
         self.dem_manager = dem_manager
-        self.circuit_type = circuit_type
-        self.num_obs = num_obs
-        self.comparative_decoding = comparative_decoding
 
         # Create internal decoder instances
         self.bp_decoder = BPDecoder(
             dem_manager=dem_manager,
-            comparative_decoding=comparative_decoding,
             cache_inputs=bp_cache_inputs,
         )
 
         self.concat_decoder = ConcatMatchingDecoder(
             dem_manager=dem_manager,
-            circuit_type=circuit_type,
-            num_obs=num_obs,
-            comparative_decoding=comparative_decoding,
         )
+
+        self.circuit_type = dem_manager.circuit_type
+        self.num_obs = dem_manager.circuit.num_observables
+        self.comparative_decoding = dem_manager.comparative_decoding
 
         # Cache for BP inputs (for compatibility with existing code)
         self._bp_inputs: Dict[str, np.ndarray] = {}
@@ -191,11 +180,11 @@ class BeliefConcatMatchingDecoder(BaseDecoder):
         for i, det_outcomes_single in enumerate(detector_outcomes):
             if verbose:
                 print(
-                    f"Processing sample {i+1}/{len(detector_outcomes)} with updated DEMs..."
+                    f"Processing sample {i + 1}/{len(detector_outcomes)} with updated DEMs..."
                 )
 
             # Step 4: Create updated DEMs using BP probabilities
-            updated_dems = self._create_updated_dems(
+            updated_dems, stage2_maps = self._create_updated_dems(
                 colors, bp_probs[i] if bp_probs.ndim > 1 else bp_probs
             )
 
@@ -203,6 +192,7 @@ class BeliefConcatMatchingDecoder(BaseDecoder):
             sample_result = self._decode_with_updated_dems(
                 det_outcomes_single.reshape(1, -1),
                 updated_dems,
+                _stage2_maps=stage2_maps,
                 colors=colors,
                 logical_value=logical_value,
                 erasure_matcher_predecoding=erasure_matcher_predecoding,
@@ -254,7 +244,7 @@ class BeliefConcatMatchingDecoder(BaseDecoder):
 
     def _create_updated_dems(
         self, colors: List[str], bp_probs: np.ndarray
-    ) -> Dict[str, Tuple[Tuple, Tuple]]:
+    ) -> tuple[dict[str, tuple[tuple, tuple]], dict[str, csr_matrix]]:
         """
         Create updated DEM matrices and probabilities using BP probabilities for each color.
 
@@ -271,7 +261,10 @@ class BeliefConcatMatchingDecoder(BaseDecoder):
             Dictionary mapping color to ((H1, p1), (H2, p2)) tuples where:
             - H1, H2 are parity check matrices for stages 1 and 2
             - p1, p2 are probability arrays for stages 1 and 2
+        dict
+            Maps from the reordered stage 2 columns to the original errors.
         """
+        stage2_maps = {}
         updated_dem_data = {}
 
         for c in colors:
@@ -279,7 +272,8 @@ class BeliefConcatMatchingDecoder(BaseDecoder):
 
             # Create updated DEMs using BP probabilities
             dem1, _ = dem1_sym.to_dem(bp_probs)
-            dem2, _ = dem2_sym.to_dem(bp_probs, sort=True)
+            dem2, order = dem2_sym.to_dem(bp_probs, sort=True)
+            stage2_maps[c] = dem2_sym.error_map_matrix[order, :]
 
             # Extract parity check matrices and probabilities
             H1, _, p1 = dem_to_parity_check(dem1)
@@ -288,7 +282,7 @@ class BeliefConcatMatchingDecoder(BaseDecoder):
             # Store in the format expected by ConcatMatchingDecoder
             updated_dem_data[c] = ((H1, p1), (H2, p2))
 
-        return updated_dem_data
+        return updated_dem_data, stage2_maps
 
     def _decode_with_updated_dems(
         self,
